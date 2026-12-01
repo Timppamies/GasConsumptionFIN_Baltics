@@ -9,6 +9,7 @@ Usage:  python fetch_data.py
 """
 import json
 import sys
+import time
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -24,21 +25,37 @@ TEMP_OUT = DATA_DIR / "fmi_temperature.csv"
 # Refuse to overwrite if the new file is much shorter than the old one
 # (a sign of an incomplete API response).
 MIN_SHARE_OF_OLD = 0.95
+RETRY_ROUNDS = 4      # first try + 3 retries
+RETRY_PAUSE_S = 120   # pause between rounds
 
 
 def main():
     today = date.today()
     start = fetch_start(today)
-    rows, dupes, failed = [], 0, []
-    for op, pt, d in series_keys():
-        try:
-            r = fetch_series(op, pt, d, start.isoformat(), today.isoformat())
-        except Exception as e:
-            failed.append(f"{op} {pt} {d}: {e}")
-            continue
-        dupes += r["dupes"]
-        rows += [(day, op, pt, d, v) for day, v in r["days"].items()]
-        print(f"{op} {pt} {d}: {len(r['days'])} days")
+    rows, dupes = [], 0
+    # ENTSOG sometimes answers with short server errors (HTTP 502/504), so
+    # series that fail are retried in later rounds after a pause.
+    pending, errors = series_keys(), {}
+    for round_no in range(1, RETRY_ROUNDS + 1):
+        if round_no > 1:
+            print(f"Retrying {len(pending)} series in {RETRY_PAUSE_S} s "
+                  f"(round {round_no}/{RETRY_ROUNDS})", flush=True)
+            time.sleep(RETRY_PAUSE_S)
+        still = []
+        for op, pt, d in pending:
+            try:
+                r = fetch_series(op, pt, d, start.isoformat(), today.isoformat())
+            except Exception as e:
+                errors[(op, pt, d)] = str(e)
+                still.append((op, pt, d))
+                continue
+            dupes += r["dupes"]
+            rows += [(day, op, pt, d, v) for day, v in r["days"].items()]
+            print(f"{op} {pt} {d}: {len(r['days'])} days", flush=True)
+        pending = still
+        if not pending:
+            break
+    failed = [f"{op} {pt} {d}: {errors[(op, pt, d)]}" for op, pt, d in pending]
     if failed:
         sys.exit("Failed series, keeping the old file:\n" + "\n".join(failed))
 
