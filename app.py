@@ -75,6 +75,57 @@ def build_monthly(raw):
     return out.sort_index()
 
 
+def build_daily_countries(raw):
+    """Daily consumption per country (TWh/d), same formulas as build_monthly."""
+    g = raw.pivot_table(index="day", columns="group", values="TWh", aggfunc="sum")
+    g = g.reindex(columns=GROUPS).fillna(0.0)
+    out = pd.DataFrame(index=g.index)
+    out["Finland"] = g["FI_in"] - g["FI_out"]
+    out["Estonia"] = g["EE_cons"]
+    out["Latvia"] = g["LV_cons"]
+    out["Lithuania"] = (g["LT_in"] - g["LT_out_lv"] - g["LT_gipl"] - g["LT_kal"])
+    out["Total"] = out[COUNTRY_COLS].sum(axis=1)
+    return out.sort_index()
+
+
+# A month a year earlier smaller than this (TWh) gives no % change: Finland and
+# Lithuania are balances, so a small or negative base would give absurd numbers.
+YOY_MIN_BASE = 0.05
+
+
+def yoy_by_month(daily_c, temps, months, last_day):
+    """Each month against the same month a year earlier.
+
+    The latest month is usually incomplete, so it is compared like-for-like:
+    only days 1..last_day.day of the same month a year earlier are counted.
+    Returns (current, previous, pct, temp_diff, cutoff) with months as index;
+    previous is NaN where there is no data a year earlier."""
+    cols = COUNTRY_COLS + ["Total"]
+    day_month = daily_c.index.str[:7]
+    day_of_month = daily_c.index.str[8:10].astype(int)
+    t = pd.Series(temps, dtype=float)
+    t_month, t_dom = t.index.str[:7], t.index.str[8:10].astype(int)
+    cur, prev, tdiff = {}, {}, {}
+    latest_month = last_day.strftime("%Y-%m")
+    cutoff = None
+    for m in months:
+        cut = 31
+        if m == latest_month and last_day < pd.Period(m, freq="M").end_time.date():
+            cut = cutoff = last_day.day
+        pm = str(pd.Period(m, freq="M") - 12)
+        cm = (day_month == m) & (day_of_month <= cut)
+        pmask = (day_month == pm) & (day_of_month <= cut)
+        cur[m] = daily_c[cm][cols].sum()
+        prev[m] = daily_c[pmask][cols].sum() if pmask.any() else pd.Series(float("nan"), index=cols)
+        tc = t[(t_month == m) & (t_dom <= cut)]
+        tp = t[(t_month == pm) & (t_dom <= cut)]
+        tdiff[m] = tc.mean() - tp.mean() if len(tc) and len(tp) else float("nan")
+    cur = pd.DataFrame(cur).T
+    prev = pd.DataFrame(prev).T
+    pct = ((cur - prev) / prev * 100).where(prev >= YOY_MIN_BASE)
+    return cur, prev, pct, pd.Series(tdiff), cutoff
+
+
 # ------------------------------------------------------------- FMI weather
 @st.cache_data(show_spinner=False)
 def read_stored_temperature(_path, mtime):
@@ -149,6 +200,7 @@ if raw.empty:
     st.stop()
 
 monthly = build_monthly(raw)
+daily_c = build_daily_countries(raw)
 
 # Temperature (optional: the app still works without it)
 try:
@@ -173,17 +225,44 @@ partial = last_day < month_end
 df_m = monthly.tail(months_to_show).copy()
 df_m[TEMP_COL] = temp_m.reindex(df_m.index)
 
+# The series are published with different delays, so the last days are not yet
+# complete for every country. YoY comparisons of incomplete periods stop at the
+# last day that every series has (series silent for over 10 days are ignored).
+series_last = raw.groupby("series")["day"].max().map(date.fromisoformat)
+active = series_last[series_last >= last_day - timedelta(days=10)]
+complete_day = min(active.min(), last_day)
+
+# Year-on-year for the months in the monthly chart (latest month like-for-like)
+yoy_cur, yoy_prev, yoy_pct, yoy_tdiff, yoy_cutoff = yoy_by_month(
+    daily_c, temps, list(df_m.index), complete_day)
+
+
+def yoy_delta(month, col):
+    """Text for st.metric's delta, or None if there is nothing to compare."""
+    if month not in yoy_pct.index or pd.isna(yoy_pct.loc[month, col]):
+        return None
+    return f"{yoy_pct.loc[month, col]:+.0f} % YoY"
+
+
 # --- KPI cards
 label = f"{latest} (partial, data through {last_day})" if partial else latest
 st.subheader(f"Latest month: {label}")
 row = monthly.loc[latest]
 k = st.columns(6)
-k[0].metric("Total", f"{row[COUNTRY_COLS].sum():.1f} TWh")
+# delta_color "off": more or less gas is not good or bad as such.
+k[0].metric("Total", f"{row[COUNTRY_COLS].sum():.1f} TWh",
+            yoy_delta(latest, "Total"), delta_color="off")
 for i, c in enumerate(COUNTRY_COLS, start=1):
-    k[i].metric(c, f"{row[c]:.1f} TWh")
+    k[i].metric(c, f"{row[c]:.1f} TWh", yoy_delta(latest, c), delta_color="off")
 t_latest = temp_m.get(latest)
+t_d = yoy_tdiff.get(latest)
 k[5].metric("Mean temp (Helsinki-Vantaa)",
-            f"{t_latest:.1f} °C" if pd.notna(t_latest) else "n/a")
+            f"{t_latest:.1f} °C" if pd.notna(t_latest) else "n/a",
+            f"{t_d:+.1f} °C YoY" if pd.notna(t_d) else None, delta_color="off")
+if yoy_cutoff:
+    st.caption(f"YoY for {latest} compares days 1–{yoy_cutoff} with the same days "
+               f"a year earlier ({complete_day} is the last day with data for "
+               "every country).")
 
 st.markdown("---")
 
@@ -240,6 +319,97 @@ st.download_button(
 
 st.markdown("---")
 
+# --- Year-on-year by month
+st.subheader("Year-on-year change by month")
+yoy_country = st.radio("Country:", ["Total"] + COUNTRY_COLS, horizontal=True,
+                       key="yoy_country")
+has_prev = yoy_prev[yoy_country].notna()
+if not has_prev.any():
+    st.info("No data a year earlier for the months shown.")
+else:
+    xs = [m + (" *" if m == latest and yoy_cutoff else "") for m in yoy_cur.index]
+    color = COLORS.get(yoy_country, "#444444")
+    pct = yoy_pct[yoy_country]
+    fig_yoy = go.Figure()
+    fig_yoy.add_trace(go.Bar(
+        x=xs, y=yoy_prev[yoy_country], name="Year earlier", marker_color="#bdbdbd",
+        customdata=[str(pd.Period(m, freq="M") - 12) for m in yoy_cur.index],
+        hovertemplate="%{customdata}: %{y:.2f} TWh<extra></extra>"))
+    fig_yoy.add_trace(go.Bar(
+        x=xs, y=yoy_cur[yoy_country], name="This year", marker_color=color,
+        text=[f"{v:+.0f} %" if pd.notna(v) else "" for v in pct],
+        textposition="outside", cliponaxis=False,
+        customdata=list(zip(yoy_cur.index, [f"{v:+.1f} %" if pd.notna(v) else "n/a"
+                                            for v in pct])),
+        hovertemplate="%{customdata[0]}: %{y:.2f} TWh (%{customdata[1]})<extra></extra>"))
+    fig_yoy.update_layout(barmode="group", template="plotly_white", height=440,
+                          hovermode="x unified", legend_title_text="",
+                          legend=dict(orientation="h", y=1.1, x=0),
+                          xaxis_tickangle=-45)
+    fig_yoy.update_yaxes(title_text=f"{yoy_country}, TWh / month", tickformat=".1f")
+    fig_yoy.update_xaxes(type="category")
+    st.plotly_chart(fig_yoy, use_container_width=True)
+
+    yoy_mode = st.radio("Table shows:", ["Change (%)", "Change (TWh)"],
+                        horizontal=True, key="yoy_mode")
+    cols = COUNTRY_COLS + ["Total"]
+    if yoy_mode == "Change (%)":
+        tab = yoy_pct[cols].copy()
+        unit_fmt, scale = "{:+.0f} %", 25.0
+    else:
+        tab = (yoy_cur[cols] - yoy_prev[cols]).copy()
+        unit_fmt, scale = "{:+.2f}", 0.5
+    tab["Temp Δ (°C)"] = yoy_tdiff
+    tab = tab[has_prev]
+    tab.index = [m + (" *" if m == latest and yoy_cutoff else "") for m in tab.index]
+    tab.index.name = "Month"
+
+    def shade(v, scale):
+        """Orange for more gas than a year earlier, blue for less."""
+        if pd.isna(v):
+            return ""
+        a = min(abs(v) / scale, 1) * 0.55
+        rgb = "235,104,52" if v > 0 else "42,120,214"
+        return f"background-color: rgba({rgb},{a:.2f})"
+
+    def shade_temp(v):
+        """Blue when colder than a year earlier, orange when warmer."""
+        if pd.isna(v):
+            return ""
+        a = min(abs(v) / 4, 1) * 0.55
+        rgb = "42,120,214" if v < 0 else "235,104,52"
+        return f"background-color: rgba({rgb},{a:.2f})"
+
+    styler = tab.style
+    style_map = getattr(styler, "map", None) or styler.applymap
+    styled = (style_map(lambda v: shade(v, scale), subset=cols))
+    styled = (getattr(styled, "map", None) or styled.applymap)(
+        shade_temp, subset=["Temp Δ (°C)"])
+    styled = styled.format(unit_fmt, subset=cols, na_rep="n/a").format(
+        "{:+.1f}", subset=["Temp Δ (°C)"], na_rep="n/a")
+    st.dataframe(styled, use_container_width=True)
+    notes = ["Each month is compared with the same month a year earlier. "
+             "Temp Δ is the Helsinki-Vantaa mean temperature difference: a colder "
+             "month usually explains part of a rise in consumption."]
+    if yoy_cutoff:
+        notes.append(f"* {latest} is incomplete: days 1–{yoy_cutoff} against the "
+                     "same days a year earlier.")
+    notes.append(f"% change is shown as n/a when the month a year earlier is below "
+                 f"{YOY_MIN_BASE} TWh (Finland and Lithuania are balances, so a "
+                 "small base gives misleading percentages).")
+    st.caption(" ".join(notes))
+    yoy_csv = pd.concat({"This year (TWh)": yoy_cur[cols], "Year earlier (TWh)": yoy_prev[cols],
+                         "Change (%)": yoy_pct[cols]}, axis=1)[has_prev]
+    yoy_csv["Temp Δ (°C)"] = yoy_tdiff
+    st.download_button(
+        "Download YoY CSV 📥",
+        yoy_csv.round(3).to_csv().encode("utf-8"),
+        file_name=f"finbalt_gas_consumption_yoy_{latest}.csv",
+        mime="text/csv",
+    )
+
+st.markdown("---")
+
 # --- Yearly chart
 st.subheader("Yearly consumption per country (TWh)")
 yearly = monthly.copy()
@@ -273,6 +443,20 @@ st.plotly_chart(fig_y, use_container_width=True)
 
 if any("YTD" in str(i) for i in y.index):
     st.caption(f"YTD = from 1 January to {last_day} (latest ENTSOG data).")
+    # Like-for-like: the same period (1 January to the same day) a year earlier.
+    prev_end = (pd.Timestamp(complete_day) - pd.DateOffset(years=1)).date()
+    ytd = daily_c[(daily_c.index >= f"{complete_day.year}-01-01")
+                  & (daily_c.index <= complete_day.isoformat())]
+    ytd_prev = daily_c[(daily_c.index >= f"{prev_end.year}-01-01")
+                       & (daily_c.index <= prev_end.isoformat())]
+    if not ytd_prev.empty:
+        parts = []
+        for c in ["Total"] + COUNTRY_COLS:
+            a, b = ytd[c].sum(), ytd_prev[c].sum()
+            if b >= YOY_MIN_BASE:
+                parts.append(f"{c} {(a - b) / b * 100:+.1f} %")
+        st.caption(f"{complete_day.year} YTD vs the same period of {prev_end.year} "
+                   f"(1 January to {prev_end:%d %B}): " + ", ".join(parts) + ".")
 
 table_y = y.copy()
 table_y.insert(len(COUNTRY_COLS), "Total", y_total)
