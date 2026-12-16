@@ -1,7 +1,7 @@
 """FinBalt Regional Gas Consumption: monthly and yearly consumption per country.
 
-Data: ENTSOG Transparency Platform (gas), FMI open data (temperature).
-Both are fetched every evening by GitHub Actions into data/ (fetch_data.py), so
+Data: ENTSOG Transparency Platform (gas), FMI open data (Helsinki-Vantaa
+temperature) and Meteostat (Riga temperature). All are fetched every evening by GitHub Actions into data/ (fetch_data.py), so
 the app normally reads them from the repository and calls the APIs only if the
 files are missing or out of date.
 Run with:  streamlit run app.py
@@ -17,11 +17,12 @@ from plotly.subplots import make_subplots
 
 from entsog import HISTORY_START, SERIES
 from fmi import fetch_temperature
+from meteostat import fetch_temperature as fetch_riga_temperature
 from store import STALE_DAYS, TOPUP_OVERLAP_DAYS, fetch_live, load_flows, source_text
 
 st.set_page_config(page_title="FinBalt Gas Consumption", page_icon="📈", layout="wide")
 
-TEMP_FILE = Path(__file__).parent / "data" / "fmi_temperature.csv"
+DATA_DIR = Path(__file__).parent / "data"
 
 GROUPS = ["EE_cons", "LV_cons", "FI_in", "FI_out",
           "LT_in", "LT_out_lv", "LT_gipl", "LT_kal"]
@@ -34,7 +35,21 @@ COLORS = {
     "Lithuania": "#9467bd",
 }
 TEMP_COLOR = "#d62728"
-TEMP_COL = "Helsinki-Vantaa temp (°C)"
+# Temperature places: (label, stored file, live fetch). Finland is shown with
+# Helsinki-Vantaa, everything else with Riga, the middle of the Baltic region.
+HELSINKI, RIGA = "Helsinki-Vantaa", "Riga"
+TEMP_SOURCES = {
+    HELSINKI: (DATA_DIR / "fmi_temperature.csv", fetch_temperature),
+    RIGA: (DATA_DIR / "riga_temperature.csv", fetch_riga_temperature),
+}
+
+
+def temp_place(country):
+    return HELSINKI if country == "Finland" else RIGA
+
+
+def temp_col(place):
+    return f"{place} temp (°C)"
 
 
 # ---------------------------------------------------------------- data load
@@ -103,7 +118,8 @@ def yoy_by_month(daily_c, temps, months, last_day):
     cols = COUNTRY_COLS + ["Total"]
     day_month = daily_c.index.str[:7]
     day_of_month = daily_c.index.str[8:10].astype(int)
-    t = pd.Series(temps, dtype=float)
+    # An empty index has no string accessor, so give it an empty string index.
+    t = pd.Series(temps, dtype=float, index=pd.Index(list(temps), dtype=str))
     t_month, t_dom = t.index.str[:7], t.index.str[8:10].astype(int)
     cur, prev, tdiff = {}, {}, {}
     latest_month = last_day.strftime("%Y-%m")
@@ -126,29 +142,31 @@ def yoy_by_month(daily_c, temps, months, last_day):
     return cur, prev, pct, pd.Series(tdiff), cutoff
 
 
-# ------------------------------------------------------------- FMI weather
+# ------------------------------------------------------------- temperatures
 @st.cache_data(show_spinner=False)
 def read_stored_temperature(_path, mtime):
-    """{day: deg C} from the stored file (mtime is the cache key)."""
+    """{day: deg C} from a stored file (mtime is the cache key)."""
     t = pd.read_csv(_path, dtype={"day": str})
     return dict(zip(t["day"], t["tday"]))
 
 
 @st.cache_data(ttl=6 * 3600, show_spinner=False)
-def fetch_temperature_live(start_str, end_str):
-    return fetch_temperature(start_str, end_str)
+def fetch_temperature_live(place, start_str, end_str):
+    return TEMP_SOURCES[place][1](start_str, end_str)
 
 
-def load_temperature(start, end, force_live=False):
-    """Stored temperatures, topped up live from FMI if missing or out of date."""
+def load_temperature(place, start, end, force_live=False):
+    """Stored temperatures, topped up live if missing or out of date."""
+    path = TEMP_SOURCES[place][0]
     temps = {}
-    if TEMP_FILE.exists():
-        temps = read_stored_temperature(TEMP_FILE, TEMP_FILE.stat().st_mtime)
+    if path.exists():
+        temps = read_stored_temperature(path, path.stat().st_mtime)
     last = date.fromisoformat(max(temps)) if temps else None
     if last is None or force_live or (end - last).days > STALE_DAYS:
         live_from = start if last is None else max(
             start, last - timedelta(days=TOPUP_OVERLAP_DAYS))
-        temps = {**temps, **fetch_temperature_live(live_from.isoformat(), end.isoformat())}
+        temps = {**temps, **fetch_temperature_live(place, live_from.isoformat(),
+                                                   end.isoformat())}
     return temps
 
 
@@ -164,7 +182,8 @@ def monthly_temperature(temps):
 st.title("📈 FinBalt Regional Gas Consumption")
 st.markdown(
     "Gas consumption per country in **Finland, Estonia, Latvia and Lithuania** "
-    "(ENTSOG, daily Physical Flow), monthly with Helsinki-Vantaa temperature, "
+    "(ENTSOG, daily Physical Flow), monthly with mean temperature (Riga, or "
+    "Helsinki-Vantaa for Finland), "
     "and yearly totals."
 )
 
@@ -202,14 +221,16 @@ if raw.empty:
 monthly = build_monthly(raw)
 daily_c = build_daily_countries(raw)
 
-# Temperature (optional: the app still works without it)
-try:
-    temps = load_temperature(HISTORY_START, today, force_live)
-    temp_m = monthly_temperature(temps)
-except Exception as e:
-    temps, temp_m = {}, pd.Series(dtype=float)
-    st.warning(f"Temperature data could not be loaded from FMI ({e}). "
-               "The chart is shown without the temperature line.")
+# Temperatures (optional: the app still works without them)
+temps, temp_m = {}, {}
+for place in TEMP_SOURCES:
+    try:
+        temps[place] = load_temperature(place, HISTORY_START, today, force_live)
+    except Exception as e:
+        temps[place] = {}
+        st.warning(f"{place} temperature could not be loaded ({e}). "
+                   "Charts are shown without it.")
+    temp_m[place] = monthly_temperature(temps[place])
 
 n_months = len(monthly)
 max_m = max(n_months, 4)
@@ -223,7 +244,8 @@ month_end = pd.Period(latest, freq="M").end_time.date()
 partial = last_day < month_end
 
 df_m = monthly.tail(months_to_show).copy()
-df_m[TEMP_COL] = temp_m.reindex(df_m.index)
+for place in TEMP_SOURCES:
+    df_m[temp_col(place)] = temp_m[place].reindex(df_m.index)
 
 # The series are published with different delays, so the last days are not yet
 # complete for every country. YoY comparisons of incomplete periods stop at the
@@ -233,8 +255,11 @@ active = series_last[series_last >= last_day - timedelta(days=10)]
 complete_day = min(active.min(), last_day)
 
 # Year-on-year for the months in the monthly chart (latest month like-for-like)
-yoy_cur, yoy_prev, yoy_pct, yoy_tdiff, yoy_cutoff = yoy_by_month(
-    daily_c, temps, list(df_m.index), complete_day)
+# Temperature difference per place; each view uses the place of its country.
+yoy_tdiff = {}
+for place in TEMP_SOURCES:
+    yoy_cur, yoy_prev, yoy_pct, yoy_tdiff[place], yoy_cutoff = yoy_by_month(
+        daily_c, temps[place], list(df_m.index), complete_day)
 
 
 def yoy_delta(month, col):
@@ -244,21 +269,17 @@ def yoy_delta(month, col):
     return f"{yoy_pct.loc[month, col]:+.0f} % YoY"
 
 
-# --- KPI cards
+# --- KPI cards (the temperature card follows the chart's selection below)
 label = f"{latest} (partial, data through {last_day})" if partial else latest
 st.subheader(f"Latest month: {label}")
 row = monthly.loc[latest]
 k = st.columns(6)
+kpi_temp = k[5].empty()
 # delta_color "off": more or less gas is not good or bad as such.
 k[0].metric("Total", f"{row[COUNTRY_COLS].sum():.1f} TWh",
             yoy_delta(latest, "Total"), delta_color="off")
 for i, c in enumerate(COUNTRY_COLS, start=1):
     k[i].metric(c, f"{row[c]:.1f} TWh", yoy_delta(latest, c), delta_color="off")
-t_latest = temp_m.get(latest)
-t_d = yoy_tdiff.get(latest)
-k[5].metric("Mean temp (Helsinki-Vantaa)",
-            f"{t_latest:.1f} °C" if pd.notna(t_latest) else "n/a",
-            f"{t_d:+.1f} °C YoY" if pd.notna(t_d) else None, delta_color="off")
 if yoy_cutoff:
     st.caption(f"YoY for {latest} compares days 1–{yoy_cutoff} with the same days "
                f"a year earlier ({complete_day} is the last day with data for "
@@ -267,17 +288,31 @@ if yoy_cutoff:
 st.markdown("---")
 
 # --- Monthly chart with temperature on the secondary axis
-st.subheader("Monthly consumption per country (TWh) and temperature (°C)")
+show = st.radio("Show:", ["Total"] + COUNTRY_COLS, horizontal=True, key="chart_country",
+                format_func=lambda c: {"Total": "Total (Riga temp)",
+                                       "Finland": "Finland (Helsinki-Vantaa temp)"}.get(c, c))
+place = temp_place(show)
+tcol = temp_col(place)
+countries = COUNTRY_COLS if show == "Total" else [show]
+t_latest = temp_m[place].get(latest)
+t_d = yoy_tdiff[place].get(latest)
+kpi_temp.metric(f"Mean temp ({place})",
+                f"{t_latest:.1f} °C" if pd.notna(t_latest) else "n/a",
+                f"{t_d:+.1f} °C YoY" if pd.notna(t_d) else None, delta_color="off")
+
+st.subheader(f"Monthly consumption per country (TWh) and {place} temperature (°C)"
+             if show == "Total" else
+             f"{show}: monthly consumption (TWh) and {place} temperature (°C)")
 fig = make_subplots(specs=[[{"secondary_y": True}]])
-for c in COUNTRY_COLS:
+for c in countries:
     fig.add_trace(
         go.Bar(x=df_m.index, y=df_m[c], name=c, marker_color=COLORS[c],
                hovertemplate="%{y:.1f} TWh"),
         secondary_y=False,
     )
-if df_m[TEMP_COL].notna().any():
+if df_m[tcol].notna().any():
     fig.add_trace(
-        go.Scatter(x=df_m.index, y=df_m[TEMP_COL], name="Helsinki-Vantaa mean temp",
+        go.Scatter(x=df_m.index, y=df_m[tcol], name=f"{place} mean temp",
                    mode="lines+markers", line=dict(color=TEMP_COLOR, width=2),
                    marker=dict(size=6), hovertemplate="%{y:.1f} °C"),
         secondary_y=True,
@@ -292,15 +327,15 @@ fig.update_yaxes(title_text="Consumption (TWh / month)", tickformat=".1f",
                  secondary_y=False)
 # Temperature axis: ticks every 5 °C, range always includes 0 °C
 temp_axis = dict(tick0=0, dtick=5)
-if df_m[TEMP_COL].notna().any():
-    t_lo = min(0, math.floor(df_m[TEMP_COL].min() / 5) * 5)
-    t_hi = max(0, math.ceil(df_m[TEMP_COL].max() / 5) * 5)
+if df_m[tcol].notna().any():
+    t_lo = min(0, math.floor(df_m[tcol].min() / 5) * 5)
+    t_hi = max(0, math.ceil(df_m[tcol].max() / 5) * 5)
     temp_axis["range"] = [t_lo, t_hi]
 fig.update_yaxes(title_text="Mean temperature (°C)", tickformat=".0f",
                  showgrid=False, zeroline=False, secondary_y=True, **temp_axis)
 st.plotly_chart(fig, use_container_width=True)
 
-if (df_m["Lithuania"] < 0).any() or (df_m["Finland"] < 0).any():
+if any((df_m[c] < 0).any() for c in countries if c in ("Finland", "Lithuania")):
     st.caption(
         "Note: Finland and Lithuania are calculated as balances, so a single "
         "month can come out low or even negative because of linepack changes."
@@ -359,7 +394,8 @@ else:
     else:
         tab = (yoy_cur[cols] - yoy_prev[cols]).copy()
         unit_fmt, scale = "{:+.2f}", 0.5
-    tab["Temp Δ (°C)"] = yoy_tdiff
+    yoy_place = temp_place(yoy_country)
+    tab["Temp Δ (°C)"] = yoy_tdiff[yoy_place]
     tab = tab[has_prev]
     tab.index = [m + (" *" if m == latest and yoy_cutoff else "") for m in tab.index]
     tab.index.name = "Month"
@@ -389,7 +425,7 @@ else:
         "{:+.1f}", subset=["Temp Δ (°C)"], na_rep="n/a")
     st.dataframe(styled, use_container_width=True)
     notes = ["Each month is compared with the same month a year earlier. "
-             "Temp Δ is the Helsinki-Vantaa mean temperature difference: a colder "
+             f"Temp Δ is the {yoy_place} mean temperature difference: a colder "
              "month usually explains part of a rise in consumption."]
     if yoy_cutoff:
         notes.append(f"* {latest} is incomplete: days 1–{yoy_cutoff} against the "
@@ -400,7 +436,7 @@ else:
     st.caption(" ".join(notes))
     yoy_csv = pd.concat({"This year (TWh)": yoy_cur[cols], "Year earlier (TWh)": yoy_prev[cols],
                          "Change (%)": yoy_pct[cols]}, axis=1)[has_prev]
-    yoy_csv["Temp Δ (°C)"] = yoy_tdiff
+    yoy_csv[f"{yoy_place} temp Δ (°C)"] = yoy_tdiff[yoy_place]
     st.download_button(
         "Download YoY CSV 📥",
         yoy_csv.round(3).to_csv().encode("utf-8"),
@@ -490,16 +526,19 @@ with st.expander("Method and caveats"):
 - The whole period is re-fetched every evening, so ENTSOG's revisions to old
   days show up the next day.
 
-**Temperature:** Finnish Meteorological Institute open data, Helsinki-Vantaa airport
-station (fmisid 100968), daily mean temperature (`tday`), averaged per month.
-The temperature is for Helsinki only and is shown as an indicator of the weather,
-not as the temperature of the whole region.
+**Temperature:** daily mean temperature, averaged per month, for one place
+as an indicator of the weather, not the temperature of the whole region.
+Finland is shown with Helsinki-Vantaa airport (Finnish Meteorological Institute
+open data, fmisid 100968, `tday`); the total and the Baltic countries with Riga
+(Meteostat, station 26422 in the city centre; gaps in the observations are filled
+with model data by Meteostat).
         """
     )
 
 with st.expander("Data quality"):
     st.write(f"Duplicate daily records dropped: {dupes}")
-    st.write(f"Temperature days loaded: {len(temps)}")
+    st.write("Temperature days loaded: " + ", ".join(
+        f"{p} {len(t)}" + (f" (through {max(t)})" if t else "") for p, t in temps.items()))
     st.write(source_text(info))
     sub = raw.copy()
     sub["Month"] = sub["day"].str[:7]
