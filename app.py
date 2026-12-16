@@ -144,9 +144,11 @@ def yoy_by_month(daily_c, temps, months, last_day):
 
 # ------------------------------------------------------------- temperatures
 @st.cache_data(show_spinner=False)
-def read_stored_temperature(_path, mtime):
-    """{day: deg C} from a stored file (mtime is the cache key)."""
-    t = pd.read_csv(_path, dtype={"day": str})
+def read_stored_temperature(path, mtime):
+    """{day: deg C} from a stored file. The path and its modification time are
+    the cache key: both are needed, because the files of a fresh checkout all
+    have the same modification time."""
+    t = pd.read_csv(path, dtype={"day": str})
     return dict(zip(t["day"], t["tday"]))
 
 
@@ -160,7 +162,7 @@ def load_temperature(place, start, end, force_live=False):
     path = TEMP_SOURCES[place][0]
     temps = {}
     if path.exists():
-        temps = read_stored_temperature(path, path.stat().st_mtime)
+        temps = read_stored_temperature(str(path), path.stat().st_mtime)
     last = date.fromisoformat(max(temps)) if temps else None
     if last is None or force_live or (end - last).days > STALE_DAYS:
         live_from = start if last is None else max(
