@@ -1,5 +1,6 @@
 """Fetch all ENTSOG series of this app into data/entsog_daily.csv and the
-Helsinki-Vantaa daily temperature (FMI) into data/fmi_temperature.csv.
+Helsinki-Vantaa daily temperature (FMI) into data/fmi_temperature.csv and
+the Riga daily temperature (Meteostat) into data/riga_temperature.csv.
 
 Run every evening by GitHub Actions (.github/workflows/update-data.yml), so the
 app can read the data from the repository instead of waiting for the API.
@@ -17,11 +18,13 @@ import pandas as pd
 
 from entsog import fetch_series, fetch_start, series_keys
 from fmi import fetch_temperature
+from meteostat import fetch_temperature as fetch_riga
 
 DATA_DIR = Path(__file__).parent / "data"
 OUT = DATA_DIR / "entsog_daily.csv"
 META = DATA_DIR / "entsog_meta.json"
 TEMP_OUT = DATA_DIR / "fmi_temperature.csv"
+RIGA_OUT = DATA_DIR / "riga_temperature.csv"
 # Refuse to overwrite if the new file is much shorter than the old one
 # (a sign of an incomplete API response).
 MIN_SHARE_OF_OLD = 0.95
@@ -84,19 +87,23 @@ def main():
     }, indent=2) + "\n")
     print(f"Wrote {len(df)} rows ({df['day'].min()} - {df['day'].max()}) to {OUT}")
 
-    # Temperature is optional for the app: if FMI fails, keep the old file.
-    try:
-        temps = fetch_temperature(start.isoformat(), today.isoformat())
-    except Exception as e:
-        print(f"WARNING: FMI temperature could not be fetched ({e}); keeping the old file.")
-        return
-    t = pd.DataFrame(sorted(temps.items()), columns=["day", "tday"])
-    if TEMP_OUT.exists() and len(t) < MIN_SHARE_OF_OLD * len(pd.read_csv(TEMP_OUT)):
-        print("WARNING: FMI returned fewer days than stored; keeping the old file.")
-        return
-    t.to_csv(TEMP_OUT, index=False)
-    print(f"Wrote {len(t)} temperature days to {TEMP_OUT}")
-
+    # Temperatures are optional for the app: if a source fails, keep its old file.
+    for name, fetch, out in (("FMI Helsinki-Vantaa", fetch_temperature, TEMP_OUT),
+                             ("Meteostat Riga", fetch_riga, RIGA_OUT)):
+        try:
+            temps = fetch(start.isoformat(), today.isoformat())
+        except Exception as e:
+            print(f"WARNING: {name} temperature could not be fetched ({e}); "
+                  "keeping the old file.")
+            continue
+        t = pd.DataFrame(sorted(temps.items()), columns=["day", "tday"])
+        if t.empty or (out.exists()
+                       and len(t) < MIN_SHARE_OF_OLD * len(pd.read_csv(out))):
+            print(f"WARNING: {name} returned fewer days than stored; keeping the old file.")
+            continue
+        t.to_csv(out, index=False)
+        print(f"Wrote {len(t)} {name} temperature days "
+              f"({t['day'].iloc[0]} - {t['day'].iloc[-1]}) to {out}")
 
 if __name__ == "__main__":
     main()
