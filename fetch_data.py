@@ -49,6 +49,12 @@ def main():
                 errors[(op, pt, d)] = str(e)
                 still.append((op, pt, d))
                 continue
+            if not r["days"]:
+                # A whole series without data is an error (for example a
+                # changed point key), not just a day that is not published yet.
+                errors[(op, pt, d)] = "no data at all"
+                still.append((op, pt, d))
+                continue
             dupes += r["dupes"]
             rows += [(day, op, pt, d, v) for day, v in r["days"].items()]
             print(f"{op} {pt} {d}: {len(r['days'])} days", flush=True)

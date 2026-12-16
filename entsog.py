@@ -51,6 +51,10 @@ def _request(params):
             r = requests.get(URL, params=params, timeout=120)
             if r.status_code == 200:
                 return r.json().get("operationalData", [])
+            if r.status_code == 404:
+                # ENTSOG answers "no data found" with 404, e.g. for a range
+                # that only holds today, which is not published yet.
+                return []
             err = f"HTTP {r.status_code}"
             if 400 <= r.status_code < 500 and r.status_code != 429:
                 break  # retrying will not help
