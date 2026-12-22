@@ -64,16 +64,36 @@ def main():
         pending = still
         if not pending:
             break
-    failed = [f"{op} {pt} {d}: {errors[(op, pt, d)]}" for op, pt, d in pending]
-    if failed:
-        sys.exit("Failed series, keeping the old file:\n" + "\n".join(failed))
-
-    df = pd.DataFrame(rows, columns=["day", "operator", "point", "direction", "kwh"])
-    df = df.sort_values(["operator", "point", "direction", "day"])
-    if df.empty:
+    cols = ["day", "operator", "point", "direction", "kwh"]
+    if not rows:
         sys.exit("ENTSOG returned no data; keeping the old file.")
-    if OUT.exists():
-        old = pd.read_csv(OUT)
+    old = pd.read_csv(OUT, dtype={"day": str}) if OUT.exists() else None
+
+    # A series that still fails after the retries keeps its stored rows, so
+    # one bad series does not stop the others from updating. A series with
+    # nothing stored (for example a new one) still fails the run.
+    df = pd.DataFrame(rows, columns=cols)
+    kept, failed = [], []
+    for op, pt, d in pending:
+        stored = None
+        if old is not None:
+            stored = old[(old["operator"] == op) & (old["point"] == pt)
+                         & (old["direction"] == d)]
+        if stored is not None and not stored.empty:
+            df = pd.concat([df, stored[cols]], ignore_index=True)
+            kept.append(f"{op} {pt} {d} ({errors[(op, pt, d)]})")
+        else:
+            failed.append(f"{op} {pt} {d}: {errors[(op, pt, d)]}")
+    if failed:
+        sys.exit("Failed series with no stored data, keeping the old file:\n"
+                 + "\n".join(failed))
+    if kept:
+        # Shown as a warning on the run, which still succeeds.
+        print("::warning::Kept the stored data for series that failed: "
+              + "; ".join(kept))
+
+    df = df.sort_values(["operator", "point", "direction", "day"])
+    if old is not None:
         if len(df) < MIN_SHARE_OF_OLD * len(old):
             sys.exit(f"Only {len(df)} rows fetched vs {len(old)} stored; "
                      "keeping the old file.")
